@@ -11,6 +11,10 @@ use crate::theme::UiTheme;
 /// egui's built-in Slider ties the idle handle color to the rail
 /// background (`widgets.inactive.bg_fill`), making it impossible to
 /// theme them independently.  This draws everything from scratch.
+///
+/// The handle follows the pointer while dragging, but `*value` is only
+/// written on release (or a click / double-click). That stops Preferences
+/// from rewriting YAML and rebuilding caches on every drag frame.
 fn accent_slider(
     ui: &mut egui::Ui,
     value: &mut usize,
@@ -32,15 +36,34 @@ fn accent_slider(
     let (rect, response) =
         ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
 
+    let draft_id = ui.id().with("accent_slider_draft");
+    let mut painted = *value;
+
     // Double-click resets to default.
     if response.double_clicked() {
         *value = default;
+        painted = default;
+        ui.ctx().data_mut(|d| d.remove::<usize>(draft_id));
     } else if let Some(pos) = response.interact_pointer_pos() {
-        // Handle dragging.
         let handle_radius = rect.height() / 2.5;
         let usable = rect.x_range().shrink(handle_radius);
         let t = ((pos.x - usable.min) / (usable.max - usable.min)).clamp(0.0, 1.0);
-        *value = lo + ((hi - lo) as f64 * t as f64).round() as usize;
+        let new_val = lo + ((hi - lo) as f64 * t as f64).round() as usize;
+        painted = new_val;
+        ui.ctx().data_mut(|d| d.insert_temp(draft_id, new_val));
+        // Commit on release or on a click that never became a drag.
+        if response.drag_stopped() || response.clicked() {
+            *value = new_val;
+            ui.ctx().data_mut(|d| d.remove::<usize>(draft_id));
+        }
+    } else if response.drag_stopped() {
+        if let Some(v) = ui.ctx().data(|d| d.get_temp::<usize>(draft_id)) {
+            *value = v;
+            painted = v;
+        }
+        ui.ctx().data_mut(|d| d.remove::<usize>(draft_id));
+    } else if let Some(v) = ui.ctx().data(|d| d.get_temp::<usize>(draft_id)) {
+        painted = v;
     }
 
     // Paint.
@@ -53,7 +76,7 @@ fn accent_slider(
     );
 
     let t = if hi > lo {
-        (*value - lo) as f32 / (hi - lo) as f32
+        painted.saturating_sub(lo) as f32 / (hi - lo) as f32
     } else {
         0.0
     };
@@ -80,7 +103,7 @@ fn accent_slider(
     if editable {
         ui.add(egui::DragValue::new(value).range(range));
     } else {
-        // Value text to the right.
+        // Value text to the right. Show the live draft while dragging.
         let text_rect = egui::Rect::from_min_size(
             egui::pos2(rect.right() + ui.spacing().item_spacing.x, rect.top()),
             egui::vec2(40.0, rect.height()),
@@ -88,7 +111,7 @@ fn accent_slider(
         ui.put(
             text_rect,
             egui::Label::new(
-                egui::RichText::new(format!("{value}"))
+                egui::RichText::new(format!("{painted}"))
                     .monospace()
                     .color(egui::Color32::from_gray(200)),
             ),
@@ -418,21 +441,24 @@ impl AppSettings {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct SettingsChanges {
-    pub pane_settings: bool,
+    /// Cache budgets, decode threads, zoom flags — apply in place.
+    pub pane_runtime: bool,
+    /// Discovery / sort options — re-enumerate open folders.
+    pub discovery: bool,
 }
 
 impl SettingsChanges {
     pub(crate) fn between(before: &AppSettings, after: &AppSettings) -> Self {
         Self {
-            pane_settings: after.cache_count != before.cache_count
+            pane_runtime: after.cache_count != before.cache_count
                 || after.lru_budget_mb != before.lru_budget_mb
                 || after.decode_threads != before.decode_threads
                 || after.mouse_wheel_zoom != before.mouse_wheel_zoom
                 || after.reset_zoom_pan_on_navigation != before.reset_zoom_pan_on_navigation
-                || after.preview_budget_mb != before.preview_budget_mb
-                || after.image_discovery_options != before.image_discovery_options
+                || after.preview_budget_mb != before.preview_budget_mb,
+            discovery: after.image_discovery_options != before.image_discovery_options,
         }
     }
 }
@@ -442,11 +468,44 @@ impl AppSettings {
         dirs::config_dir().map(|d| d.join("viewskater-egui").join("settings.yaml"))
     }
 
+    /// Clamp fields to the ranges the Preferences UI exposes. Protects
+    /// against a hand-edited or corrupted YAML that would freeze navigation
+    /// (`decode_threads: 0`, `cache_count: 0`) or panic the accent slider.
+    pub(crate) fn sanitize(&mut self) {
+        self.cache_count = self.cache_count.clamp(1, 20);
+        self.lru_budget_mb = self.lru_budget_mb.clamp(128, 4096);
+        self.decode_threads = self.decode_threads.clamp(1, 16);
+        self.preview_budget_mb = self.preview_budget_mb.min(1024);
+        if !self.metadata_panel_width.is_finite() || self.metadata_panel_width < 200.0 {
+            self.metadata_panel_width = crate::metadata_panel::DEFAULT_WIDTH;
+        }
+    }
+
     pub fn load() -> Self {
-        let settings = Self::config_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_yaml::from_str(&s).ok())
-            .unwrap_or_default();
+        let path = Self::config_path();
+        let mut settings = match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(raw) => match serde_yaml::from_str::<Self>(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    log::warn!("Failed to parse settings, using defaults: {e}");
+                    // Keep the broken file so the user can recover it.
+                    if let Some(p) = path.as_ref() {
+                        let bak = p.with_extension("yaml.bak");
+                        if let Err(copy_err) = std::fs::copy(p, &bak) {
+                            log::warn!(
+                                "Could not back up broken settings to {}: {copy_err}",
+                                bak.display()
+                            );
+                        } else {
+                            log::warn!("Broken settings copied to {}", bak.display());
+                        }
+                    }
+                    Self::default()
+                }
+            },
+            None => Self::default(),
+        };
+        settings.sanitize();
         log::debug!("Loaded settings: {:?}", settings);
         settings
     }
@@ -867,4 +926,43 @@ fn render_performance_tab(ui: &mut egui::Ui, settings: &mut AppSettings, theme: 
     });
 
     ui.add_space(10.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_clamps_zero_threads_and_cache() {
+        let mut s = AppSettings {
+            cache_count: 0,
+            decode_threads: 0,
+            lru_budget_mb: 1,
+            preview_budget_mb: 99999,
+            metadata_panel_width: f32::NAN,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.cache_count, 1);
+        assert_eq!(s.decode_threads, 1);
+        assert_eq!(s.lru_budget_mb, 128);
+        assert_eq!(s.preview_budget_mb, 1024);
+        assert!(s.metadata_panel_width.is_finite());
+    }
+
+    #[test]
+    fn settings_changes_split_runtime_from_discovery() {
+        let before = AppSettings::default();
+        let mut after = before.clone();
+        after.lru_budget_mb = 512;
+        let changes = SettingsChanges::between(&before, &after);
+        assert!(changes.pane_runtime);
+        assert!(!changes.discovery);
+
+        after = before.clone();
+        after.image_discovery_options.recursive = !before.image_discovery_options.recursive;
+        let changes = SettingsChanges::between(&before, &after);
+        assert!(!changes.pane_runtime);
+        assert!(changes.discovery);
+    }
 }

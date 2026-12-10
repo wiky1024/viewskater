@@ -330,7 +330,7 @@ impl SlidingWindowCache {
             running_decodes: HashMap::new(),
             pending_uploads: VecDeque::new(),
             pending_decodes: VecDeque::new(),
-            max_decode_threads: decode_threads,
+            max_decode_threads: decode_threads.max(1),
             decode_times_ms: None,
             ctx: ctx.clone(),
         }

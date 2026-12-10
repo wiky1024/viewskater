@@ -996,9 +996,12 @@ impl eframe::App for App {
         // Settings modal — auto-saves on any change inside the modal.
         let settings_changes =
             settings::show_settings_modal(ctx, &mut self.settings, &mut self.show_settings, &self.theme);
-        if settings_changes.pane_settings {
+        if settings_changes.pane_runtime {
+            // Budgets, thread count and zoom flags: apply in place. Do not
+            // re-enumerate folders or throw away the temporary View → Sort By.
             self.apply_settings_to_caches();
-            // also reload panes but ensure image discovery options are updated
+        }
+        if settings_changes.discovery {
             self.current_sort = self.settings.image_discovery_options.sort_order;
             self.reload_sorted_panes(ctx);
         }

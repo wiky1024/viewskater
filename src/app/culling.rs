@@ -153,8 +153,11 @@ impl App {
     }
 
     /// Confirmation shown when the trash move would be a permanent delete
-    /// (Windows network shares and removable media). Enter confirms,
-    /// Escape cancels.
+    /// (Windows network shares and removable media). Escape and clicking
+    /// outside cancel. Permanent delete requires an explicit click on the
+    /// red button — Enter alone must not confirm, because egui treats Enter
+    /// on a focused Cancel button as a click and the old code then overwrote
+    /// that cancel with confirm.
     pub(super) fn show_permanent_delete_modal(&mut self, ctx: &egui::Context) {
         let Some(paths) = self.pending_permanent_delete.clone() else {
             return;
@@ -214,14 +217,13 @@ impl App {
                     });
             });
 
-        let (enter, escape) = ctx.input(|i| {
-            (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape))
-        });
-        if enter {
-            decision = Some(true);
-        } else if escape {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             decision = Some(false);
         }
+        // Enter is intentionally not a confirm shortcut. egui already treats
+        // Enter on a focused button as a click; the previous code then
+        // overwrote a Cancel click with confirm. Permanent delete must come
+        // from an explicit click on the red button.
 
         match decision {
             Some(true) => {

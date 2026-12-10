@@ -18,6 +18,8 @@ mod cr3;
 mod raf;
 mod tiff;
 
+pub(crate) use tiff::exif_within_budget;
+
 /// Small RAW files for the tests in `file_io`.
 #[cfg(test)]
 pub(crate) mod test_files {

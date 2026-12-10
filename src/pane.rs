@@ -443,15 +443,31 @@ impl Pane {
     }
 
     /// Drag the slider to `idx`. Returns true if image was loaded.
+    ///
+    /// When the load is throttled, `current_index` stays put so the title,
+    /// metadata and Delete target keep matching the pixels on screen. The
+    /// slider handle still follows the pointer (it paints from the drag
+    /// position, not from `current_index`). Leaving the index unchanged also
+    /// means the next frame still sees `idx != current_index` and retries.
     pub(crate) fn apply_slider_target(&mut self, idx: usize, ctx: &egui::Context) -> bool {
+        self.apply_slider_target_inner(idx, ctx, false)
+    }
+
+    /// Like [`Self::apply_slider_target`], but ignores the throttle. Used on
+    /// drag release so the final handle position always becomes current.
+    pub(crate) fn apply_slider_target_forced(&mut self, idx: usize, ctx: &egui::Context) -> bool {
+        self.apply_slider_target_inner(idx, ctx, true)
+    }
+
+    fn apply_slider_target_inner(
+        &mut self,
+        idx: usize,
+        ctx: &egui::Context,
+        force: bool,
+    ) -> bool {
         let clamped = idx.min(self.image_paths.len().saturating_sub(1));
         if clamped == self.current_index {
             return false;
-        }
-        self.current_index = clamped;
-
-        if self.reset_zoom_pan_on_navigation {
-            self.reset_view();
         }
 
         let found_in_cache = self
@@ -460,15 +476,24 @@ impl Pane {
             .and_then(|c| c.loaded_for(clamped));
 
         if let Some(loaded) = found_in_cache {
+            self.current_index = clamped;
+            if self.reset_zoom_pan_on_navigation {
+                self.reset_view();
+            }
             self.set_current(Some(loaded), ctx);
             true
-        } else if let Some(loader) = &mut self.slider_loader {
-            if loader.should_load() {
-                self.load_sync(ctx);
-                true
-            } else {
-                false
+        } else if force
+            || self
+                .slider_loader
+                .as_mut()
+                .is_some_and(|loader| loader.should_load())
+        {
+            self.current_index = clamped;
+            if self.reset_zoom_pan_on_navigation {
+                self.reset_view();
             }
+            self.load_sync(ctx);
+            true
         } else {
             false
         }

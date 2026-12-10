@@ -115,6 +115,13 @@ pub fn parse_exif(bytes: Vec<u8>) -> ExifData {
     if bytes.is_empty() {
         return ExifData::None;
     }
+    // Refuse blocks that would make kamadak-exif allocate unboundedly
+    // (repeated IFD pointers or aliased huge ASCII values). See
+    // `raw::exif_within_budget`.
+    if !crate::raw::exif_within_budget(&bytes) {
+        log::debug!("EXIF refused: repeated IFDs or oversized values");
+        return ExifData::Unreadable;
+    }
     let mut reader = exif::Reader::new();
     reader.continue_on_error(true);
     let parsed = reader.read_raw(bytes).or_else(|e| {
@@ -717,5 +724,38 @@ mod tests {
         assert_eq!(parse_exif(b"not exif at all".to_vec()), ExifData::Unreadable);
         assert_eq!(parse_exif(Vec::new()), ExifData::None);
         assert_eq!(parse_exif(b"Exif\0\0".to_vec()), ExifData::None);
+    }
+
+    /// Two ExifIFD pointers to the same child IFD. Without the budget
+    /// pre-check, kamadak-exif would visit the child once per pointer and a
+    /// larger fan-out would exhaust memory. With the check, we refuse early.
+    #[test]
+    fn repeated_exif_ifd_pointers_are_refused() {
+        let mut block = Vec::new();
+        block.extend_from_slice(b"II");
+        block.extend_from_slice(&42u16.to_le_bytes());
+        block.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at 8
+
+        let child_at = 8 + 2 + 2 * 12 + 4; // after IFD0
+        // IFD0: two ExifIFD LONG pointers to the same child.
+        block.extend_from_slice(&2u16.to_le_bytes());
+        for _ in 0..2 {
+            block.extend_from_slice(&0x8769u16.to_le_bytes()); // ExifIFD
+            block.extend_from_slice(&4u16.to_le_bytes()); // LONG
+            block.extend_from_slice(&1u32.to_le_bytes());
+            block.extend_from_slice(&(child_at as u32).to_le_bytes());
+        }
+        block.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+
+        // Child IFD: one Orientation SHORT.
+        block.extend_from_slice(&1u16.to_le_bytes());
+        block.extend_from_slice(&0x0112u16.to_le_bytes());
+        block.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        block.extend_from_slice(&1u32.to_le_bytes());
+        block.extend_from_slice(&1u16.to_le_bytes());
+        block.extend_from_slice(&0u16.to_le_bytes());
+        block.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(parse_exif(block), ExifData::Unreadable);
     }
 }

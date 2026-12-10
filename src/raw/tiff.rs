@@ -184,6 +184,92 @@ pub(super) fn entries_of(block: &[u8], order: ByteOrder, offset: u32) -> Option<
     block.get(start + 2..(start + 2).checked_add(count * 12)?)
 }
 
+/// ASCII type: kamadak-exif splits on every NUL into a `Vec<Vec<u8>>`, which
+/// can cost far more than the input size when many entries alias one span.
+const TYPE_ASCII: u16 = 2;
+
+/// Walk an EXIF/TIFF block the way kamadak-exif would and refuse it when the
+/// estimated parse cost exceeds a budget, or when an IFD is reached twice.
+///
+/// kamadak-exif 0.6.1 follows every Exif/GPS/Interop pointer without
+/// deduplicating, so a few dozen repeated pointers explode into billions of
+/// entries and abort the process on allocation failure. `catch_unwind` cannot
+/// catch that. Returning `false` lets the caller treat the block as
+/// `Unreadable` instead.
+pub(crate) fn exif_within_budget(block: &[u8]) -> bool {
+    let Some((order, ifd0)) = header_of(block) else {
+        // Not a TIFF header — leave the error to kamadak-exif.
+        return true;
+    };
+    // Entry overhead plus headroom for value copies; ASCII is charged higher
+    // because it materializes one Vec per NUL-separated piece.
+    let budget = (block.len() as u64)
+        .saturating_mul(4)
+        .saturating_add(64 * 1024);
+    let mut spent = 0u64;
+    let mut seen: Vec<u32> = Vec::new();
+    // (ifd_offset, follow_next_ifd_link)
+    let mut stack = vec![(ifd0, true)];
+
+    while let Some((at, in_chain)) = stack.pop() {
+        if seen.contains(&at) || seen.len() >= 24 {
+            return false;
+        }
+        seen.push(at);
+        let Some(entries) = entries_of(block, order, at) else {
+            continue;
+        };
+        for bytes in entries.chunks_exact(12) {
+            let e = Entry { order, bytes };
+            // Only charge values that actually sit inside the block.
+            // kamadak skips truncated values; RAW EXIF prefixes often keep
+            // IFD entries whose payloads (e.g. RW2 image data) were left out.
+            let size = e.value_size();
+            let value_in_block = size <= 4 || {
+                let ofs = e.value_or_offset() as usize;
+                size
+                    .try_into()
+                    .ok()
+                    .and_then(|n: usize| ofs.checked_add(n))
+                    .and_then(|end| block.get(ofs..end))
+                    .is_some()
+            };
+            let value_cost = if !value_in_block {
+                0
+            } else if e.kind() == TYPE_ASCII {
+                24u64.saturating_mul(e.count() as u64)
+            } else {
+                size
+            };
+            spent = spent.saturating_add(48).saturating_add(value_cost);
+            if spent > budget {
+                return false;
+            }
+            if matches!(e.tag(), TAG_EXIF_IFD | TAG_GPS_IFD | TAG_INTEROP_IFD) {
+                if let Some(child) = e.single() {
+                    stack.push((child, false));
+                }
+            }
+        }
+        if in_chain {
+            let Some(next_at) = (at as usize)
+                .checked_add(2)
+                .and_then(|n| n.checked_add(entries.len()))
+            else {
+                continue;
+            };
+            if let Some(next) = block
+                .get(next_at..next_at + 4)
+                .map(|b| order.u32(b))
+                .filter(|&n| n != 0)
+            {
+                stack.push((next, true));
+            }
+        }
+    }
+    true
+}
+
 /// The JPEG candidates, the orientation and the EXIF block of a TIFF-based
 /// RAW file. `None` when the file is not TIFF-based.
 pub(super) fn find<R: Read + Seek>(source: &mut Source<R>) -> io::Result<Option<JpegsAndExif>> {

@@ -163,7 +163,12 @@ impl App {
         let mut shown = false;
         if let Some(idx) = result.target {
             for pane in &mut self.panes {
-                if pane.apply_slider_target(idx, ctx) {
+                let loaded = if result.released {
+                    pane.apply_slider_target_forced(idx, ctx)
+                } else {
+                    pane.apply_slider_target(idx, ctx)
+                };
+                if loaded {
                     self.perf.record_image_load();
                     shown = true;
                 }
@@ -188,7 +193,12 @@ impl App {
     ) {
         if let Some(idx) = result.target {
             if let Some(pane) = self.panes.get_mut(pane_idx) {
-                if pane.apply_slider_target(idx, ctx) {
+                let loaded = if result.released {
+                    pane.apply_slider_target_forced(idx, ctx)
+                } else {
+                    pane.apply_slider_target(idx, ctx)
+                };
+                if loaded {
                     self.perf.record_image_load();
                 }
             }
